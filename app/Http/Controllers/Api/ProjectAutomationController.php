@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Exceptions\ApiException;
 use App\Models\Project;
+use App\Models\ProjectAutomationAIFailure;
 use App\Models\ProjectAutomationVersion;
 use App\Models\ProjectColumn;
 use App\Models\ProjectFlowItem;
@@ -25,8 +26,13 @@ class ProjectAutomationController extends AbstractController
         }
         $input = Request::input('configuration');
         $generated = is_array($input)
-            ? ['configuration' => $input, 'provenance' => (array) Request::input('provenance', ['source' => 'external-agent'])]
-            : ProjectAutomation::generate((string) Request::input('goal'), (string) Request::input('repository', ''));
+            ? ['configuration' => $input, 'provenance' => ProjectAutomation::externalProvenance((array) Request::input('provenance', []))]
+            : ProjectAutomation::generate(
+                (string) Request::input('goal'),
+                (string) Request::input('repository', ''),
+                createdBy: (int) $user->userid,
+                operation: 'create',
+            );
         $project = ProjectAutomation::initialize($generated['configuration'], $generated['provenance'], $user->userid);
         $project->pushMsg('update', $project->toArray());
         return Base::retSuccess('添加成功', $project);
@@ -64,6 +70,55 @@ class ProjectAutomationController extends AbstractController
         ]);
     }
 
+    /** @api {get} api/project/automation/failures 获取受权限保护的 AI 配置生成失败记录 */
+    public function failures()
+    {
+        $user = User::auth();
+        $projectId = max(0, (int) Request::input('project_id', 0));
+        $query = ProjectAutomationAIFailure::query();
+        if ($projectId > 0) {
+            // Only project owners and deputies may inspect model failure metadata.
+            Project::userProject($projectId, true, true);
+            $query->where('project_id', $projectId);
+        } else {
+            // Failed project creation has no project id yet, so it remains private to its initiator.
+            $query->whereNull('project_id')->where('created_by', $user->userid)->where('operation', 'create');
+        }
+
+        $beforeId = max(0, (int) Request::input('before_id', 0));
+        if ($beforeId > 0) {
+            $query->where('id', '<', $beforeId);
+        }
+        $records = $query->orderByDesc('id')->limit(21)->get([
+            'id', 'project_id', 'operation', 'attempt', 'failure_stage', 'failure_code',
+            'request_id', 'model_provider', 'model', 'response_model', 'response_id',
+            'response_trace_id', 'http_status', 'response_usage', 'usage_source', 'created_at',
+        ]);
+        $hasMore = $records->count() > 20;
+        $items = $records->take(20)->map(fn (ProjectAutomationAIFailure $failure) => [
+            'id' => (int) $failure->id,
+            'operation' => $failure->operation,
+            'attempt' => (int) $failure->attempt,
+            'failure_stage' => $failure->failure_stage,
+            'failure_code' => $failure->failure_code,
+            'request_id' => $failure->request_id,
+            'model_provider' => $failure->model_provider,
+            'model' => $failure->model,
+            'response_model' => $failure->response_model,
+            'response_id' => $failure->response_id,
+            'response_trace_id' => $failure->response_trace_id,
+            'http_status' => $failure->http_status ? (int) $failure->http_status : null,
+            'response_usage' => $failure->response_usage,
+            'usage_source' => $failure->usage_source,
+            'created_at' => $failure->created_at,
+        ])->values();
+        return Base::retSuccess('success', [
+            'items' => $items,
+            'next_before_id' => $hasMore && $items->isNotEmpty() ? (int) $items->last()['id'] : null,
+            'retention_days' => 90,
+        ]);
+    }
+
     /** @api {post} api/project/automation/propose 生成项目配置变更 */
     public function propose()
     {
@@ -71,8 +126,14 @@ class ProjectAutomationController extends AbstractController
         $project = Project::userProject((int) Request::input('project_id'), true, true);
         $input = Request::input('configuration');
         $generated = is_array($input)
-            ? ['configuration' => $input, 'provenance' => (array) Request::input('provenance', ['source' => 'external-agent'])]
-            : ProjectAutomation::generate((string) Request::input('goal'), (string) Request::input('repository', ''));
+            ? ['configuration' => $input, 'provenance' => ProjectAutomation::externalProvenance((array) Request::input('provenance', []))]
+            : ProjectAutomation::generate(
+                (string) Request::input('goal'),
+                (string) Request::input('repository', ''),
+                createdBy: (int) $user->userid,
+                projectId: (int) $project->id,
+                operation: 'propose',
+            );
         $version = ProjectAutomation::propose($project, $generated['configuration'], $generated['provenance'], $user->userid, (int) Request::input('base_version'));
         if ($version->status === 'applied') {
             $project->fresh()->pushMsg('update', $project->fresh()->toArray());

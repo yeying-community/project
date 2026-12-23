@@ -6,6 +6,7 @@ use App\Models\Setting;
 use App\Models\User;
 use Cache;
 use Carbon\Carbon;
+use Illuminate\Support\Str;
 
 /**
  * AI 助手模块
@@ -99,7 +100,7 @@ class AI
      * @param bool $resRaw 是否返回原始数据
      * @return array
      */
-    public function request($resRaw = false)
+    public function request($resRaw = false, bool $includeHttpMetadata = false)
     {
         $provider = $this->providerConfig ?: self::resolveTextProvider();
         if (!$provider) {
@@ -119,7 +120,7 @@ class AI
         $baseUrl = $provider['base_url'] ?: 'https://api.openai.com/v1';
         $url = $baseUrl . ($this->urlPath ?: '/chat/completions');
 
-        $result = Ihttp::ihttp_request($url, $this->post, $headers, $this->timeout);
+        $result = $this->sendHttpRequest($url, $this->post, $headers, $this->timeout, $includeHttpMetadata);
         if (Base::isError($result)) {
             return Base::retError("AI 接口请求失败", $result);
         }
@@ -138,6 +139,11 @@ class AI
         }
 
         return Base::retSuccess("success", $result);
+    }
+
+    protected function sendHttpRequest(string $url, mixed $post, array $headers, int $timeout, bool $includeHttpMetadata): array
+    {
+        return Ihttp::ihttp_request($url, $post, $headers, $timeout, $includeHttpMetadata);
     }
 
     /**
@@ -322,21 +328,27 @@ class AI
      *                        role: system | user | assistant
      * @param int $timeout 超时时间（秒）
      * @param bool $noCache 是否禁用缓存
-     * @return array 返回结果，成功时 data 包含 content 字段
+     * @return array 返回结果，成功时 data 包含响应内容和有限的模型调用来源元数据
      */
     public static function invoke(array $messages, int $timeout = 60, bool $noCache = true): array
     {
         if (!Apps::isInstalled('ai')) {
-            return Base::retError('应用「AI Assistant」未安装');
+            return Base::retError('应用「AI Assistant」未安装', [
+                'failure_stage' => 'preflight', 'failure_code' => 'assistant_not_installed',
+            ]);
         }
 
         if (empty($messages)) {
-            return Base::retError('消息内容不能为空');
+            return Base::retError('消息内容不能为空', [
+                'failure_stage' => 'preflight', 'failure_code' => 'invalid_messages',
+            ]);
         }
 
         $provider = self::resolveTextProvider();
         if (!$provider) {
-            return Base::retError("请先配置 AI 助手");
+            return Base::retError("请先配置 AI 助手", [
+                'failure_stage' => 'preflight', 'failure_code' => 'provider_not_configured',
+            ]);
         }
 
         // 转换消息格式
@@ -363,11 +375,18 @@ class AI
         }
 
         if (empty($formattedMessages)) {
-            return Base::retError('消息内容格式错误');
+            return Base::retError('消息内容格式错误', [
+                'failure_stage' => 'preflight', 'failure_code' => 'invalid_messages',
+            ]);
         }
 
-        // 构建缓存 key
-        $cacheKey = "AIInvoke::" . md5(json_encode($formattedMessages));
+        // Model metadata is part of this response, so a cache entry must follow provider changes too.
+        $cacheKey = "AIInvoke::" . md5(json_encode([
+            'vendor' => $provider['vendor'],
+            'model' => $provider['model'],
+            'base_url' => $provider['base_url'],
+            'messages' => $formattedMessages,
+        ]));
         if ($noCache) {
             Cache::forget($cacheKey);
         }
@@ -386,20 +405,36 @@ class AI
             $ai = new self($post);
             $ai->setProvider($provider);
             $ai->setTimeout($timeout);
+            $requestId = (string) Str::uuid();
+            $ai->setHeaders(['X-Request-ID' => $requestId]);
 
-            $res = $ai->request();
+            $res = $ai->request(true, true);
             if (Base::isError($res)) {
-                return Base::retError("AI 调用失败", $res);
+                return Base::retError("AI 调用失败", [
+                    'failure_stage' => 'transport',
+                    'failure_code' => 'request_failed',
+                    'request_id' => $requestId,
+                    'model' => $provider['model'],
+                    'model_provider' => $provider['vendor'],
+                    'model_source' => 'request_configuration',
+                ]);
             }
 
-            $content = $res['data'];
-            if (empty($content)) {
-                return Base::retError("AI 返回内容为空");
+            $normalized = AIInvokeResponse::fromHttpResponse($res['data'] ?? [], $requestId);
+            if (Base::isError($normalized)) {
+                return Base::retError($normalized['msg'], array_merge($normalized['data'] ?? [], [
+                    'model' => $provider['model'],
+                    'model_provider' => $provider['vendor'],
+                    'model_source' => 'request_configuration',
+                ]));
             }
 
-            return Base::retSuccess("success", [
-                'content' => $content,
-            ]);
+            return Base::retSuccess("success", array_merge($normalized['data'], [
+                // 该标识表示请求配置中的模型，不代表上游最终执行的模型。
+                'model' => $provider['model'],
+                'model_provider' => $provider['vendor'],
+                'model_source' => 'request_configuration',
+            ]));
         });
 
         if (Base::isError($result)) {
