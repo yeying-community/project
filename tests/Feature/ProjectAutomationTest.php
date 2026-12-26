@@ -116,10 +116,11 @@ class ProjectAutomationTest extends TestCase
         $http = new \Illuminate\Http\Client\Factory;
         $http->preventStrayRequests();
         $http->fake([
-            'api.github.com/repos/*/pulls/*' => Http::response(['merged' => $merged, 'base' => ['repo' => ['full_name' => 'yeying-community/project']],
+            'api.github.com/repos/*/pulls/*' => Http::response(['number' => 21, 'state' => $merged ? 'closed' : 'open', 'merged' => $merged, 'base' => ['repo' => ['full_name' => 'yeying-community/project']],
                 'head' => ['sha' => $sha ?: str_repeat('a', 40)], 'updated_at' => '2026-12-17T12:00:00Z']),
-            'api.github.com/repos/*/commits/*/check-runs*' => Http::response(['total_count' => 1, 'check_runs' => [['status' => 'completed', 'conclusion' => $conclusion]]]),
-            'api.github.com/repos/*/commits/*/status*' => Http::response(['total_count' => 0, 'statuses' => [], 'state' => 'pending']),
+            'api.github.com/repos/*/commits/*/check-runs*' => Http::response(['total_count' => 1, 'check_runs' => [['head_sha' => $sha ?: str_repeat('a', 40),
+                'app' => ['slug' => 'github-actions'], 'name' => 'phpunit', 'status' => 'completed', 'conclusion' => $conclusion]]]),
+            'api.github.com/repos/*/commits/*/status*' => Http::response(['sha' => $sha ?: str_repeat('a', 40), 'total_count' => 0, 'statuses' => [], 'state' => 'pending']),
         ]);
         Http::swap($http);
     }
@@ -158,6 +159,7 @@ class ProjectAutomationTest extends TestCase
             Request::create('/api/project/execution/one', 'GET', ['task_id' => 1]),
             Request::create('/api/project/execution/claim', 'POST', ['task_id' => 1]),
             Request::create('/api/project/execution/report', 'POST', ['task_id' => 1]),
+            Request::create('/api/project/execution/observe', 'POST', ['task_id' => 1]),
         ] as $request) {
             AutomationTokenService::authorizeStandardRequest($token, $request);
         }
@@ -281,6 +283,7 @@ class ProjectAutomationTest extends TestCase
             Request::create('/api/project/task/update', 'POST', ['task_id' => 1]),
             Request::create('/api/project/execution/request', 'POST', ['task_id' => 1]),
             Request::create('/api/project/execution/transition', 'POST', ['task_id' => 1]),
+            Request::create('/api/project/execution/followup', 'POST', ['task_id' => 1]),
             Request::create('/api/dialog/msg/sendtext', 'POST', ['dialog_id' => 1]),
             Request::create('/api/file/lists', 'GET'),
             Request::create('/api/project/execution/claim', 'GET', ['task_id' => 1]),
@@ -392,6 +395,22 @@ class ProjectAutomationTest extends TestCase
 
         $this->assertSame($configuredRevision + 1, $task->fresh()->delivery_gates['solution']['revision']);
         $this->rejected(fn () => TaskDeliveryGate::decide($task, 1, 'solution', $configuredRevision, 'approved', '旧版本的方案结论'), '关卡已更新');
+    }
+
+    public function test_manual_unblock_clears_only_transition_waits_and_preserves_independent_alerts(): void
+    {
+        $task = $this->managed();
+        TaskAutomation::transition($task, 1, 'blocked', '等待环境', 'transition-blocked');
+        $this->assertSame('transition', TaskAutomation::current($task)->waiting_source);
+        $ready = ProjectFlowItem::where('workflow_key', 'ready')->firstOrFail();
+        $task->refresh()->updateTask(['flow_item_id' => $ready->id]);
+        $this->assertNull(TaskAutomation::current($task)->next_review_at);
+        $this->assertNull(TaskAutomation::current($task)->waiting_reason);
+        TaskAutomation::transition($task, 1, 'blocked', '等待环境', 'transition-blocked-second');
+        DB::table('project_task_automations')->where('task_id', 1)->update(['waiting_source' => 'run']);
+        $task->refresh()->updateTask(['flow_item_id' => $ready->id]);
+        $this->assertSame('等待环境', TaskAutomation::current($task)->waiting_reason);
+        $this->assertNotNull(TaskAutomation::current($task)->next_review_at);
     }
 
     public function test_transition_is_idempotent_and_conflicting_reuse_is_rejected(): void
@@ -519,7 +538,8 @@ class ProjectAutomationTest extends TestCase
     {
         $task = $this->withTarget();
         $this->rejected(fn () => TaskAutomation::target($task, 2, str_repeat('b', 41), 21), '有效的目标提交');
-        TaskDeliveryEvidence::record($task, 'github', $this->evidence('pr'), 'github-pr-1', false);
+        $this->fakeGitHub(true, 'failure');
+        $this->assertTrue(ProjectAutomationReconciler::process(1));
         $this->assertSame(['ci'], TaskAutomation::missingEvidence(TaskAutomation::current($task)));
         TaskAutomation::target($task, 2, str_repeat('b', 40), 21);
         $this->assertSame(['pr', 'ci'], TaskAutomation::missingEvidence(TaskAutomation::current($task)));
@@ -528,8 +548,8 @@ class ProjectAutomationTest extends TestCase
     public function test_reopening_task_invalidates_evidence_and_advances_revision(): void
     {
         $task = $this->withTarget();
-        TaskDeliveryEvidence::record($task, 'github', $this->evidence('pr'), 'github-reopen-pr', false);
-        TaskDeliveryEvidence::record($task, 'github', $this->evidence('ci'), 'github-reopen-ci', false);
+        $this->fakeGitHub();
+        $this->assertTrue(ProjectAutomationReconciler::process(1));
         $record = TaskAutomation::current($task);
         $this->assertSame([], TaskAutomation::missingEvidence($record));
 
@@ -592,6 +612,79 @@ class ProjectAutomationTest extends TestCase
         $this->assertSame('failed', ProjectDeliveryEvidence::orderByDesc('id')->first()->status);
     }
 
+    public function test_a_new_github_notification_holds_acceptance_until_a_current_observation(): void
+    {
+        $task = $this->withTarget();
+        $this->fakeGitHub();
+        TaskDeliveryEvidence::github($task);
+        $gate = $task->fresh()->delivery_gates['acceptance'];
+        $this->assertTrue(ProjectTaskDeliveryGate::where('kind', 'acceptance')->sole()->actionable);
+        config()->set('dootask.project_automation.github_secret', 'event-test');
+        $body = json_encode(['repository' => ['full_name' => 'yeying-community/project'], 'number' => 21]);
+        $request = Request::create('/api/project/integration/github', 'POST', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_X_GITHUB_EVENT' => 'pull_request',
+            'HTTP_X_HUB_SIGNATURE_256' => 'sha256=' . hash_hmac('sha256', $body, 'event-test'),
+        ], $body);
+        $this->assertSame([1], TaskDeliveryEvidence::githubWebhook($request));
+        $this->assertSame(['pr', 'ci'], TaskAutomation::missingEvidence(TaskAutomation::current($task)));
+        $this->assertFalse(ProjectTaskDeliveryGate::where('kind', 'acceptance')->sole()->actionable);
+        $this->rejected(fn () => TaskDeliveryGate::decide($task, 1, 'acceptance', $gate['revision'], 'approved', '等待同步'), '证据齐全');
+        $this->assertTrue(ProjectAutomationReconciler::process(1));
+        $this->assertSame([], TaskAutomation::missingEvidence(TaskAutomation::current($task)));
+        $this->assertTrue(ProjectTaskDeliveryGate::where('kind', 'acceptance')->sole()->actionable);
+    }
+
+    public function test_tester_success_requires_a_real_count_for_every_distinct_case(): void
+    {
+        $task = $this->withTarget();
+        $caseIds = ['PJ-AUTO-001', 'PJ-AUTO-002'];
+        TaskAutomation::plan($task, ['require_tester' => true, 'tester_suite' => 'project',
+            'tester_suite_revision' => 'suite-v1', 'tester_case_ids' => $caseIds, 'reason' => '要求双项回归'], 2);
+        $payload = $this->evidence();
+        $payload['details']['case_ids'] = $caseIds;
+        $this->rejected(fn () => TaskDeliveryEvidence::record($task, 'tester', $payload, 'tester-partial-total'), '全部通过');
+        $payload['details']['passed'] = 2;
+        foreach (['failed' => false, 'skipped' => '0', 'passed' => '2 runs', 'flaky' => 1] as $key => $value) {
+            $invalid = $payload;
+            $invalid['details'][$key] = $value;
+            $this->rejected(fn () => TaskDeliveryEvidence::record($task, 'tester', $invalid, 'tester-bad-' . $key), '全部通过');
+        }
+        $this->assertFalse(TaskDeliveryEvidence::record($task, 'tester', $payload, 'tester-full-success')['duplicate']);
+        $this->assertSame(1, ProjectDeliveryEvidence::count());
+    }
+
+    public function test_a_new_batch_with_missing_cases_replaces_an_earlier_success_without_claiming_coverage(): void
+    {
+        $task = $this->withTarget();
+        $cases = ['PJ-AUTO-001', 'PJ-AUTO-002'];
+        $record = TaskAutomation::plan($task, ['require_tester' => true, 'tester_suite' => 'project',
+            'tester_suite_revision' => 'suite-v1', 'tester_case_ids' => $cases, 'reason' => '检查完整批次'], 2);
+        $payload = $this->evidence();
+        $payload['details']['case_ids'] = $cases;
+        $payload['details']['passed'] = 2;
+        $payload['details']['started_at'] = time() - 60;
+        $this->rejected(fn () => TaskDeliveryEvidence::record($task, 'tester', $payload, 'tester-before-task'), '已过期');
+        $payload['details']['started_at'] = $payload['details']['occurred_at'];
+        TaskDeliveryEvidence::record($task, 'tester', $payload, 'tester-first-verified');
+        $this->assertNotContains('tester', TaskAutomation::missingEvidence($record));
+        $payload['details']['occurred_at']++;
+        $payload['details']['run_id'] = 'run-2';
+        $payload['details']['case_ids'] = [$cases[0]];
+        $payload['details']['missing_case_ids'] = [$cases[1]];
+        $payload['details']['passed'] = 1;
+        $payload['details']['internal'] = 'private field';
+        $this->rejected(fn () => TaskDeliveryEvidence::record($task, 'tester', $payload, 'tester-false-pass'), '套件和用例');
+        $payload['status'] = 'failed';
+        TaskDeliveryEvidence::record($task, 'tester', $payload, 'tester-next-incomplete');
+        $review = TaskDeliveryEvidence::assessment($record);
+        $this->assertContains('tester', $review['missing']);
+        $this->assertSame('failed', $review['evidence']['tester']['status']);
+        $this->assertSame(1, $review['evidence']['tester']['facts']['missing_count']);
+        $this->assertSame([$cases[1]], $review['evidence']['tester']['facts']['missing_case_ids']);
+        $this->assertStringNotContainsString('private field', json_encode($review));
+        $this->assertSame($cases, $review['tester_required']['case_ids']);
+    }
+
     public function test_signed_webhook_enforces_hmac_timestamp_and_project_binding(): void
     {
         $this->withTarget();
@@ -607,7 +700,12 @@ class ProjectAutomationTest extends TestCase
         $this->rejected(fn () => TaskDeliveryEvidence::receive($make($payload, (string) time(), 'wrong')), '签名无效');
         $this->rejected(fn () => TaskDeliveryEvidence::receive($make($payload, (string) (time() - 600))), '已过期');
         $this->rejected(fn () => TaskDeliveryEvidence::receive($make(array_replace($payload, ['project_id' => 2]), (string) time())), '来源、仓库');
+        $this->rejected(fn () => TaskDeliveryEvidence::receive($make(array_replace($payload, ['revision' => '2x']), (string) time())), '来源、仓库');
         $this->assertFalse(TaskDeliveryEvidence::receive($make($payload, (string) time()))['duplicate']);
+        config()->set('dootask.project_automation.tester_secret', 'rotated-test-secret');
+        $this->rejected(fn () => TaskDeliveryEvidence::receive($make($payload, (string) time())), '签名无效');
+        $this->assertTrue(TaskDeliveryEvidence::receive($make($payload, (string) time(), 'rotated-test-secret'))['duplicate']);
+        $this->assertSame(1, ProjectDeliveryEvidence::count());
     }
 
     public function test_finished_archived_or_paused_task_rejects_new_evidence(): void
@@ -661,6 +759,12 @@ class ProjectAutomationTest extends TestCase
         $this->rejected(fn () => TaskDeliveryEvidence::record($task, 'deployer', $payload, 'deployment-old-gate'), '部署授权');
         $payload['details']['gate_revision'] = $task->fresh()->delivery_gates['deployment']['revision'];
         $this->assertFalse(TaskDeliveryEvidence::record($task, 'deployer', $payload, 'deployment-approved', false)['duplicate']);
+        $record = TaskAutomation::current($task);
+        $this->assertNotContains('deployment', TaskAutomation::missingEvidence($record));
+        TaskDeliveryGate::configure($task, 2, 'deployment', 1, 2);
+        TaskDeliveryGate::decide($task, 1, 'deployment', 3, 'approved', '第二次授权');
+        $this->assertContains('deployment', TaskAutomation::missingEvidence($record));
+        $this->assertSame('outdated', TaskDeliveryEvidence::assessment($record)['evidence']['deployment']['status']);
     }
 
     public function test_configuration_cas_and_automatic_additions_preserve_meaning(): void
@@ -750,10 +854,32 @@ class ProjectAutomationTest extends TestCase
             'api_key' => 'private-api-key',
         ])];
 
-        $this->rejected(
-            fn () => ProjectAutomationAIStub::generate('维护项目任务管理', 'yeying-community/project', 2, 1, 'propose'),
-            '项目配置生成失败',
-        );
+        try {
+            ProjectAutomationAIStub::generate('维护项目任务管理', 'yeying-community/project', 2, 1, 'propose');
+            $this->fail('The request should have been rejected');
+        } catch (ApiException $exception) {
+            $this->assertStringContainsString('项目配置生成失败', $exception->getMessage());
+            $this->assertSame([
+                [
+                    'id' => 1,
+                    'attempt' => 1,
+                    'failure_stage' => 'transport',
+                    'failure_code' => 'request_failed',
+                    'request_id' => 'request-failed-1',
+                    'model_provider' => 'openai',
+                    'model' => 'configured-model',
+                    'http_status' => null,
+                ],
+            ], $exception->getData()['failure_diagnostics'] ?? null);
+            $this->assertArrayNotHasKey('error', $exception->getData());
+            $this->assertArrayNotHasKey('api_key', $exception->getData());
+            $response = $this->app->make(\Illuminate\Contracts\Debug\ExceptionHandler::class)
+                ->render(request(), $exception);
+            $body = json_decode($response->getContent(), true);
+            $this->assertSame(200, $response->getStatusCode());
+            $this->assertSame(0, $body['ret']);
+            $this->assertSame($exception->getData(), $body['data']);
+        }
 
         $failure = ProjectAutomationAIFailure::firstOrFail();
         $this->assertSame(1, ProjectAutomationAIFailure::count());
@@ -782,10 +908,23 @@ class ProjectAutomationTest extends TestCase
             ]);
         }
 
-        $this->rejected(
-            fn () => ProjectAutomationAIStub::generate('维护项目任务管理', 'yeying-community/project', 2, null, 'create'),
-            '项目配置校验失败',
-        );
+        try {
+            ProjectAutomationAIStub::generate('维护项目任务管理', 'yeying-community/project', 2, null, 'create');
+            $this->fail('The request should have been rejected');
+        } catch (ApiException $exception) {
+            $this->assertStringContainsString('项目配置校验失败', $exception->getMessage());
+            $this->assertCount(3, $exception->getData()['failure_diagnostics'] ?? []);
+            foreach ($exception->getData()['failure_diagnostics'] as $index => $diagnostic) {
+                $failure = ProjectAutomationAIFailure::whereRequestId('request-invalid-' . ($index + 1))->firstOrFail();
+                $this->assertSame((int) $failure->id, $diagnostic['id']);
+                $this->assertSame($index + 1, $diagnostic['attempt']);
+                $this->assertSame('configuration_validation', $diagnostic['failure_stage']);
+                $this->assertSame('configuration_invalid', $diagnostic['failure_code']);
+                $this->assertSame('request-invalid-' . ($index + 1), $diagnostic['request_id']);
+            }
+            $this->assertArrayNotHasKey('reason', $exception->getData()['failure_diagnostics'][0]);
+            $this->assertArrayNotHasKey('response_usage', $exception->getData()['failure_diagnostics'][0]);
+        }
 
         $this->assertSame(3, ProjectAutomationAIFailure::count());
         $failures = ProjectAutomationAIFailure::orderBy('attempt')->get();
@@ -817,6 +956,120 @@ class ProjectAutomationTest extends TestCase
         $this->assertSame('自动化测试', $generated['configuration']['name']);
         $this->assertSame('request-success-1', $generated['provenance']['model_calls'][0]['request_id']);
         $this->assertSame(0, ProjectAutomationAIFailure::count());
+    }
+
+    public function test_preflight_generation_failure_returns_an_audit_id_without_requiring_a_request_id(): void
+    {
+        ProjectAutomationAIStub::$responses = [\App\Module\Base::retError('private preflight detail', [
+            'failure_stage' => 'preflight',
+            'failure_code' => 'provider_not_configured',
+            'prompt' => 'private user goal',
+        ])];
+
+        try {
+            ProjectAutomationAIStub::generate('维护项目任务管理', createdBy: 2);
+            $this->fail('The request should have been rejected');
+        } catch (ApiException $exception) {
+            $diagnostics = $exception->getData()['failure_diagnostics'] ?? [];
+            $this->assertCount(1, $diagnostics);
+            $failure = ProjectAutomationAIFailure::firstOrFail();
+            $this->assertSame((int) $failure->id, $diagnostics[0]['id']);
+            $this->assertSame('preflight', $diagnostics[0]['failure_stage']);
+            $this->assertSame('provider_not_configured', $diagnostics[0]['failure_code']);
+            $this->assertNull($diagnostics[0]['request_id']);
+            $this->assertNull($diagnostics[0]['model']);
+            $this->assertNull($diagnostics[0]['model_provider']);
+            $this->assertArrayNotHasKey('prompt', $diagnostics[0]);
+            $this->assertArrayNotHasKey('context_digest', $diagnostics[0]);
+            request()->query->set('project_id', 0);
+            RequestContext::save('auth', User::fillInstance(['userid' => 2]));
+            $result = (new ProjectAutomationController)->failures();
+            $this->assertSame($diagnostics[0]['id'], $result['data']['items'][0]['id']);
+        }
+    }
+
+    public function test_transport_failure_after_invalid_configuration_returns_all_current_attempts_only(): void
+    {
+        $previous = ProjectAutomation::recordGenerationFailure(2, null, 'create', 1, str_repeat('a', 64), [
+            'request_id' => 'previous-call',
+        ]);
+        ProjectAutomationAIStub::$responses = [
+            \App\Module\Base::retSuccess('success', [
+                'content' => 'invalid JSON', 'request_id' => 'current-invalid',
+            ]),
+            \App\Module\Base::retError('private HTTP error', [
+                'failure_stage' => 'http_response', 'failure_code' => 'http_error',
+                'request_id' => 'current-http-error', 'http_status' => 429,
+            ]),
+        ];
+
+        try {
+            ProjectAutomationAIStub::generate('维护项目任务管理', createdBy: 2);
+            $this->fail('The request should have been rejected');
+        } catch (ApiException $exception) {
+            $diagnostics = $exception->getData()['failure_diagnostics'] ?? [];
+            $this->assertCount(2, $diagnostics);
+            $this->assertSame([1, 2], array_column($diagnostics, 'attempt'));
+            $this->assertSame(['current-invalid', 'current-http-error'], array_column($diagnostics, 'request_id'));
+            $this->assertSame('configuration_validation', $diagnostics[0]['failure_stage']);
+            $this->assertSame('http_response', $diagnostics[1]['failure_stage']);
+            $this->assertSame(429, $diagnostics[1]['http_status']);
+            $this->assertNotContains((int) $previous->id, array_column($diagnostics, 'id'));
+            $this->assertCount(0, ProjectAutomationAIStub::$responses);
+        }
+        $this->assertSame(3, ProjectAutomationAIFailure::count());
+    }
+
+    public function test_generation_failure_diagnostics_reuse_normalized_persisted_metadata(): void
+    {
+        ProjectAutomationAIStub::$responses = [\App\Module\Base::retError('private detail', [
+            'failure_stage' => 'untrusted-stage', 'failure_code' => 'untrusted-code',
+            'request_id' => str_repeat('r', 90), 'model_provider' => str_repeat('p', 50),
+            'model' => str_repeat('m', 250), 'http_status' => '429',
+            'response_usage' => ['total_tokens' => 42], 'response_id' => 'private-response-id',
+            'response_trace_id' => 'private-response-trace', 'api_key' => 'private-api-key',
+        ])];
+
+        try {
+            ProjectAutomationAIStub::generate('维护项目任务管理', createdBy: 2);
+            $this->fail('The request should have been rejected');
+        } catch (ApiException $exception) {
+            $failure = ProjectAutomationAIFailure::firstOrFail();
+            $this->assertSame([
+                'id' => (int) $failure->id,
+                'attempt' => 1,
+                'failure_stage' => 'transport',
+                'failure_code' => 'request_failed',
+                'request_id' => str_repeat('r', 64),
+                'model_provider' => str_repeat('p', 32),
+                'model' => str_repeat('m', 191),
+                'http_status' => null,
+            ], $exception->getData()['failure_diagnostics'][0] ?? null);
+            $this->assertSame(['failure_diagnostics'], array_keys($exception->getData()));
+        }
+    }
+
+    public function test_successful_retry_keeps_earlier_failure_in_audit_without_changing_success_response(): void
+    {
+        ProjectAutomationAIStub::$responses = [
+            \App\Module\Base::retSuccess('success', [
+                'content' => 'invalid JSON', 'request_id' => 'failed-before-success',
+            ]),
+            \App\Module\Base::retSuccess('success', [
+                'content' => json_encode($this->configuration(), JSON_UNESCAPED_UNICODE),
+                'request_id' => 'success-after-retry',
+            ]),
+        ];
+
+        $generated = ProjectAutomationAIStub::generate('维护项目任务管理', createdBy: 2);
+
+        $this->assertSame(['configuration', 'provenance'], array_keys($generated));
+        $this->assertSame(2, $generated['provenance']['attempts']);
+        $this->assertSame(['failed-before-success', 'success-after-retry'],
+            array_column($generated['provenance']['model_calls'], 'request_id'));
+        $this->assertSame(1, ProjectAutomationAIFailure::count());
+        $this->assertSame('failed-before-success', ProjectAutomationAIFailure::firstOrFail()->request_id);
+        $this->assertCount(0, ProjectAutomationAIStub::$responses);
     }
 
     public function test_ai_failure_list_is_limited_to_project_leads_or_their_own_unassigned_creation_attempts(): void
@@ -1239,7 +1492,10 @@ class ProjectAutomationTest extends TestCase
         $http->preventStrayRequests();
         $http->fake(['*' => Http::response([], 503)]);
         Http::swap($http);
+        $this->assertTrue(ProjectTaskDeliveryGate::where('kind', 'acceptance')->sole()->actionable);
         $this->assertFalse(ProjectAutomationReconciler::process((int) $task->id));
+        $this->assertFalse(ProjectTaskDeliveryGate::where('kind', 'acceptance')->sole()->actionable);
+        $this->assertSame('unverified', TaskDeliveryEvidence::assessment($record)['evidence']['ci']['status']);
 
         $this->assertSame(['pr', 'ci'], TaskAutomation::missingEvidence($record->fresh()));
         $gate = $task->fresh()->delivery_gates['acceptance'];
@@ -1253,6 +1509,7 @@ class ProjectAutomationTest extends TestCase
         $this->assertNull($record->fresh()->waiting_reason);
         $this->assertNull($record->fresh()->next_review_at);
         $this->assertSame(4, ProjectDeliveryEvidence::whereTaskId($task->id)->count());
+        $this->assertTrue(ProjectTaskDeliveryGate::where('kind', 'acceptance')->sole()->actionable);
     }
 
     public function test_repeated_github_snapshot_can_restore_a_previous_success(): void

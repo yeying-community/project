@@ -2,7 +2,7 @@
 
 > 此文件由 `./cmd artisan doc:api-map` 生成，勿手改。
 
-接口总数：348
+接口总数：350
 
 ## 路由规则
 
@@ -190,11 +190,13 @@ API 使用动态路由（见 `routes/web.php`），URL 段映射为控制器方�
 | api/project/execution/one | TaskAutomationController::one() | get | 获取任务执行、证据与审计记录 |
 | api/project/execution/queue | TaskAutomationController::queue() | get | 获取项目待领取执行请求 |
 | api/project/execution/workbench | TaskAutomationController::workbench() | get | 获取需要处理的审核与执行事项 |
+| api/project/execution/followup | TaskAutomationController::followup() | post | 指派或处理任务跟进 |
 | api/project/execution/plan | TaskAutomationController::plan() | post | 更新任务自动生成的执行约定 |
 | api/project/execution/target | TaskAutomationController::target() | post | 关联目标提交与 PR |
 | api/project/execution/transition | TaskAutomationController::transition() | post | 按任务版本与证据推进工作状态 |
 | api/project/execution/request | TaskAutomationController::request() | post | 建立受限 Agent 执行请求 |
 | api/project/execution/claim | TaskAutomationController::claim() | post | 使用执行身份领取任务 |
+| api/project/execution/observe | TaskAutomationController::observe() | post | 回传有限用量与本机停止观察 |
 | api/project/execution/report | TaskAutomationController::report() | post | 回传执行状态与摘要 |
 | api/project/execution/pause | TaskAutomationController::pause() | post | 暂停或恢复任务自动化 |
 | api/project/execution/sync | TaskAutomationController::sync() | post | 从 GitHub 重新核验交付证据 |

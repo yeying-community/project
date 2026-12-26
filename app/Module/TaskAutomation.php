@@ -4,10 +4,10 @@ namespace App\Module;
 
 use App\Exceptions\ApiException;
 use App\Models\AbstractModel;
+use App\Models\AutomationToken;
 use App\Models\Project;
 use App\Models\ProjectAgentRun;
 use App\Models\ProjectAutomationVersion;
-use App\Models\ProjectDeliveryEvidence;
 use App\Models\ProjectFlowItem;
 use App\Models\ProjectLifecycleEvent;
 use App\Models\ProjectPermission;
@@ -15,7 +15,6 @@ use App\Models\ProjectTask;
 use App\Models\ProjectTaskAutomation;
 use App\Models\User;
 use App\Services\RequestContext;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class TaskAutomation
@@ -24,6 +23,12 @@ class TaskAutomation
     {
         $user = RequestContext::get('auth');
         return request()->attributes->has('automation_token') || (is_object($user) && (bool) $user->bot);
+    }
+
+    public static function executionOnly(): bool
+    {
+        $token = request()->attributes->get('automation_token');
+        return $token instanceof AutomationToken && $token->allowsScope(AutomationToken::SCOPE_AGENT_EXECUTION);
     }
 
     public static function requireHuman(): void
@@ -106,7 +111,7 @@ class TaskAutomation
             if ($task->complete_at || $task->archived_at) {
                 throw new ApiException('请先重新打开任务再调整执行约定');
             }
-            if (array_diff(array_keys($proposal), ['risk_level', 'require_tester', 'require_deployment', 'tester_suite', 'tester_suite_revision', 'tester_case_ids', 'deployment_environment', 'acceptance', 'reason'])) {
+            if (array_diff(array_keys($proposal), ['risk_level', 'require_tester', 'require_deployment', 'tester_suite', 'tester_suite_revision', 'tester_case_ids', 'deployment_environment', 'acceptance', 'reason', 'budget'])) {
                 throw new ApiException('执行约定包含不支持的字段');
             }
             $reason = ProjectAutomationSchema::text($proposal['reason'] ?? '', 1, 2000);
@@ -115,6 +120,9 @@ class TaskAutomation
                 throw new ApiException('任务风险级别无效');
             }
             $policy = $record->policy;
+            if (array_key_exists('budget', $proposal)) {
+                $policy['budget'] = TaskExecutionBudget::proposal($record, $proposal['budget']);
+            }
             foreach (['require_tester', 'require_deployment'] as $key) {
                 if (array_key_exists($key, $proposal)) {
                     if (!is_bool($proposal[$key])) {
@@ -167,11 +175,12 @@ class TaskAutomation
             if ($policy['require_deployment']) {
                 $risk = 'high';
             }
+            $previousRisk = $record->risk_level;
             $record->risk_level = $risk;
             $record->policy = $policy;
             self::invalidate($task, $record, '执行约定已变更');
             self::syncGates($task, $record, (int) Project::findOrFail($task->project_id)->userid);
-            self::event($task, 'task.policy', ['reason' => $reason, 'risk_level' => $risk, 'policy' => $policy]);
+            self::event($task, 'task.policy', ['reason' => $reason, 'previous_risk_level' => $previousRisk, 'risk_level' => $risk, 'policy' => $policy]);
             return $record->fresh();
         });
     }
@@ -228,7 +237,6 @@ class TaskAutomation
                 $record->pull_number = $pullNumber ?: null;
                 self::invalidate($task, $record, '交付版本已变更', true);
                 self::event($task, 'task.target', ['head_sha' => $sha, 'pull_number' => $pullNumber]);
-                ProjectAutomationReconciler::enqueue((int) $task->id);
             }
             return $record->fresh();
         });
@@ -238,20 +246,30 @@ class TaskAutomation
     {
         $record->revision++;
         $record->waiting_reason = $reason;
+        $record->waiting_source = null;
         $record->next_review_at = null;
         $record->save();
+        ProjectAutomationReconciler::resetForRevision($record);
         $runs = ProjectAgentRun::whereTaskId($task->id)->whereIn('status', ['queued', 'running', 'waiting']);
-        $runs->update($preserveRuns ? ['task_revision' => $record->revision] : ['status' => 'cancelled', 'secret_hash' => null]);
-        TaskDeliveryGate::invalidate($task, array_keys(TaskDeliveryGate::KINDS));
+        if ($preserveRuns) {
+            $runs->update(['task_revision' => $record->revision]);
+        } else {
+            foreach ($runs->lockForUpdate()->get() as $run) {
+                TaskExecutionBudget::finish($run, 'cancelled');
+            }
+        }
+        TaskDeliveryGate::invalidate($task, array_keys(TaskDeliveryGate::KINDS), true);
         $task->save();
     }
 
-    public static function contentChanged(ProjectTask $task): void
+    public static function contentChanged(ProjectTask $task): bool
     {
         if ($record = ProjectTaskAutomation::whereTaskId($task->id)->first()) {
             self::invalidate($task, $record, '任务内容已变更');
             self::event($task, 'task.revised', ['reason' => '任务内容已变更']);
+            return true;
         }
+        return false;
     }
 
     public static function syncProjectPolicy(ProjectTaskAutomation $record, ProjectAutomationVersion $version): void
@@ -319,24 +337,24 @@ class TaskAutomation
 
     public static function missingEvidence(ProjectTaskAutomation $record): array
     {
-        $required = [];
-        foreach (['require_pr' => 'pr', 'require_ci' => 'ci', 'require_tester' => 'tester', 'require_deployment' => 'deployment'] as $flag => $kind) {
-            if (!empty($record->policy[$flag])) {
-                $required[] = $kind;
-            }
+        return TaskDeliveryEvidence::assessment($record)['missing'];
+    }
+
+    /** A manual move can leave a hold created by the transition API. Preserve independent run/sync alerts. */
+    public static function stateChanged(ProjectTask $task, int $before): void
+    {
+        $record = ProjectTaskAutomation::whereTaskId($task->id)->first();
+        if (!$record) {
+            return;
         }
-        $passed = [];
-        if ($record->head_sha) {
-            // The latest result for each kind is authoritative, including a later failure.
-            $latest = ProjectDeliveryEvidence::whereTaskId($record->task_id)->where('task_revision', $record->revision)
-                ->where('head_sha', $record->head_sha)->orderByDesc('id')->get()->unique('kind');
-            $passed = $latest->where('status', 'passed')->pluck('kind')->all();
+        $state = ProjectFlowItem::find($task->flow_item_id)?->workflow_key;
+        if ($record->waiting_source === 'transition') {
+            $record->waiting_reason = null;
+            $record->waiting_source = null;
+            $record->next_review_at = null;
+            $record->save();
         }
-        if (array_intersect($required, ['pr', 'ci']) && DB::table('project_evidence_syncs')
-            ->where('task_id', $record->task_id)->whereNotNull('last_error')->exists()) {
-            $passed = array_diff($passed, ['pr', 'ci']);
-        }
-        return array_values(array_diff($required, $passed));
+        self::event($task, 'task.state', ['before' => $before, 'after' => $task->flow_item_id, 'workflow_key' => $state]);
     }
 
     public static function transition(ProjectTask $task, int $revision, string $state, string $reason, string $key): ProjectLifecycleEvent
@@ -359,10 +377,12 @@ class TaskAutomation
             $task->updateTask(['flow_item_id' => $target->id]);
             $record->refresh();
             if ($state === 'blocked' || $state === 'review') {
-                $record->waiting_reason = $reason;
+                $record->waiting_reason = trim($reason);
+                $record->waiting_source = 'transition';
                 $record->next_review_at = now()->addDay();
             } else {
                 $record->waiting_reason = null;
+                $record->waiting_source = null;
                 $record->next_review_at = null;
             }
             $record->save();
